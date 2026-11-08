@@ -1,0 +1,136 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>06 · 平移缩放 | webgpu-lab</title>
+<p id="status" role="status">正在启动 WebGPU…</p>
+<p id="stats" style="font:14px/1.6 monospace;white-space:pre"></p>
+<canvas id="c" width="640" height="360" style="background:#111;max-width:100%;height:auto;touch-action:none;cursor:grab"></canvas>
+<script type="module">
+const status = document.getElementById("status");
+const stats = document.getElementById("stats");
+try {
+if (!navigator.gpu) throw new Error("当前浏览器无法使用 WebGPU，请先运行第一篇的环境检测页。");
+const adapter = await navigator.gpu.requestAdapter();
+if (!adapter) throw new Error("未找到可用的 GPU 适配器，请检查浏览器与硬件支持。");
+const device  = await adapter.requestDevice();
+
+const canvas  = document.getElementById('c');
+const context = canvas.getContext('webgpu');
+const format  = navigator.gpu.getPreferredCanvasFormat();
+context.configure({ device, format });
+device.addEventListener("uncapturederror", e => { status.textContent = "GPU 错误：" + e.error.message; });
+
+// 统计真正交给 GPU 的字节数：包一层 writeBuffer / writeTexture
+const sent = { buffer: 0, texture: 0, textureCalls: 0 };
+const q = device.queue, wb = q.writeBuffer.bind(q), wt = q.writeTexture.bind(q);
+q.writeBuffer  = (buf, off, data, ...r) => { sent.buffer += data.byteLength; return wb(buf, off, data, ...r); };
+q.writeTexture = (dst, data, ...r) => { sent.texture += data.byteLength; sent.textureCalls++; return wt(dst, data, ...r); };
+
+// 3×3 张瓦片，每张一张 8×8 纹理。颜色由同一个函数按地图坐标算出，所以河和路在瓦片之间是接上的
+const N = 8;
+function mapColor(u, v) {                                   // u、v：以瓦片为单位的地图坐标，0~3
+  const river = Math.abs(v - (1.5 + 0.55 * Math.sin(u * 1.3 + 0.3) - 0.1 * u));
+  if (river < 0.16) return [111, 168, 220];                 // 河
+  if (Math.abs(v - 2.3) < 0.07 || Math.abs(u - 1.15) < 0.07) return [242, 237, 227];   // 路
+  const h = Math.sin(Math.floor(u * N) * 12.9898 + Math.floor(v * N) * 78.233) * 43758.5453;
+  return h - Math.floor(h) > 0.6 ? [141, 191, 106] : [201, 162, 126];                   // 绿地 / 建成区
+}
+
+// 顶点缓冲区：9 个四边形 × 6 个顶点，每个顶点 (x, y, u, v) 4 个 f32 = 16 字节。x、y 用瓦片坐标
+const verts = [];
+for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++)
+  for (const [a, b] of [[0, 0], [1, 0], [0, 1], [0, 1], [1, 0], [1, 1]]) verts.push(i + a, j + b, a, b);
+const vertexData = new Float32Array(verts);
+const vertexBuffer = device.createBuffer({ size: vertexData.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+q.writeBuffer(vertexBuffer, 0, vertexData);
+
+// 相机：center (2 个 f32) + scale + aspect，正好 16 字节
+const camera = new Float32Array([1.5, 1.5, 1.2, canvas.width / canvas.height]);
+const cameraBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+const shader = device.createShaderModule({ code: `
+struct Camera { center : vec2f, scale : f32, aspect : f32 };
+@group(0) @binding(0) var<uniform> cam : Camera;
+@group(0) @binding(1) var samp : sampler;
+@group(0) @binding(2) var tex : texture_2d<f32>;
+
+struct Out { @builtin(position) pos : vec4f, @location(0) uv : vec2f };
+
+@vertex fn vs(@location(0) p : vec2f, @location(1) uv : vec2f) -> Out {
+  let d = (p - cam.center) * cam.scale;                     // 地图坐标减去相机中心，再乘缩放
+  var o : Out;
+  o.pos = vec4f(d.x / cam.aspect, -d.y, 0.0, 1.0);          // 地图 y 向下，裁剪空间 y 向上
+  o.uv = uv;
+  return o;
+}
+@fragment fn fs(@location(0) uv : vec2f) -> @location(0) vec4f {
+  return textureSample(tex, samp, uv);
+}
+`});
+
+const pipeline = device.createRenderPipeline({
+  layout: 'auto',
+  vertex: { module: shader, entryPoint: 'vs', buffers: [{ arrayStride: 16, attributes: [
+    { shaderLocation: 0, offset: 0, format: 'float32x2' },
+    { shaderLocation: 1, offset: 8, format: 'float32x2' },
+  ] }] },
+  fragment: { module: shader, entryPoint: 'fs', targets: [{ format }] },
+});
+
+// 9 张纹理、9 个 bind group，都只在这里建一次；每个 bind group 引用的是同一块 cameraBuffer
+const sampler = device.createSampler();
+const groups = [];
+for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) {
+  const px = new Uint8Array(N * N * 4);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++)
+    px.set([...mapColor(i + (x + 0.5) / N, j + (y + 0.5) / N), 255], (y * N + x) * 4);
+  const texture = device.createTexture({ size: [N, N], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  q.writeTexture({ texture }, px, { bytesPerRow: N * 4 }, [N, N]);
+  groups.push(device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: cameraBuffer } },
+    { binding: 1, resource: sampler },
+    { binding: 2, resource: texture.createView() },
+  ] }));
+}
+const setup = { ...sent };
+
+// 拖动平移、滚轮缩放：只改 camera 这 4 个数
+let drag = null;
+canvas.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointerup', () => { drag = null; });
+canvas.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const k = 2 / (camera[2] * canvas.clientHeight);          // 屏幕 1 像素对应多少个瓦片单位
+  camera[0] -= (e.clientX - drag[0]) * k;
+  camera[1] -= (e.clientY - drag[1]) * k;
+  drag = [e.clientX, e.clientY];
+});
+canvas.addEventListener('wheel', e => { e.preventDefault(); camera[2] *= Math.exp(-e.deltaY * 0.001); }, { passive: false });
+
+let frames = 0, lastBytes = 0;
+function frame() {
+  const before = sent.buffer;
+  q.writeBuffer(cameraBuffer, 0, camera);                   // 每帧唯一的一次上传
+  lastBytes = sent.buffer - before;
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginRenderPass({ colorAttachments: [{
+    view: context.getCurrentTexture().createView(),          // 每帧重新取
+    clearValue: { r: 0.07, g: 0.07, b: 0.09, a: 1 }, loadOp: 'clear', storeOp: 'store',
+  }] });
+  pass.setPipeline(pipeline);
+  pass.setVertexBuffer(0, vertexBuffer);
+  for (let t = 0; t < 9; t++) { pass.setBindGroup(0, groups[t]); pass.draw(6, 1, t * 6); }
+  pass.end();
+  q.submit([encoder.finish()]);
+  frames++;
+  if (frames % 10 === 1) stats.textContent =
+    `启动时：顶点 ${vertexData.byteLength} 字节，纹理 ${setup.textureCalls} 张共 ${setup.texture} 字节\n` +
+    `已绘制 ${frames} 帧，最近一帧上传 ${lastBytes} 字节，启动后纹理上传 ${sent.textureCalls - setup.textureCalls} 次\n` +
+    `center (${camera[0].toFixed(2)}, ${camera[1].toFixed(2)})  scale ${camera[2].toFixed(2)}`;
+  requestAnimationFrame(frame);
+}
+status.textContent = "拖动平移，滚轮缩放。";
+requestAnimationFrame(frame);
+} catch (error) {
+  status.textContent = "无法启动：" + error.message;
+}
+</script>

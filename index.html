@@ -48,6 +48,14 @@
       <a href="05/"><strong>05 · 地图瓦片就是一张纹理</strong></a>
       <p>一张小图传进 GPU 当纹理，放大时切换 nearest 和 linear，看硬边和过渡的差别。</p>
     </li>
+    <li>
+      <a href="06/"><strong>06 · 拖动地图时 GPU 在忙什么</strong></a>
+      <p>拖动和缩放一块瓦片地图，数一数每帧往 GPU 写了什么：只有 16 字节的相机 uniform。</p>
+    </li>
+    <li>
+      <a href="07/"><strong>07 · 移动地图时瓦片的加载与释放</strong></a>
+      <p>拖动 NASA 影像地图，看新瓦片怎么请求、建纹理，划出屏幕的请求怎么取消，用过的纹理怎么 destroy。</p>
+    </li>
   </ol>
   <footer>WebGPU 需要 HTTPS 和支持 WebGPU 的浏览器；不支持时，环境检测页会直接告诉你卡在哪一步。</footer>
 </main>

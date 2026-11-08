@@ -1,0 +1,191 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>07 · 按需加载瓦片 | webgpu-lab</title>
+<p id="status" role="status">正在启动 WebGPU…</p>
+<p id="stats" style="font:14px/1.6 monospace;white-space:pre-wrap;overflow-wrap:anywhere"></p>
+<canvas id="c" width="768" height="432" style="background:#111;max-width:100%;height:auto;touch-action:none;cursor:grab"></canvas>
+<p style="font:13px/1.6 sans-serif;color:#666">影像：NASA Blue Marble Next Generation，经 NASA GIBS 获取</p>
+<script type="module">
+const status = document.getElementById("status");
+const stats = document.getElementById("stats");
+try {
+if (!navigator.gpu) throw new Error("当前浏览器无法使用 WebGPU，请先运行第一篇的环境检测页。");
+const adapter = await navigator.gpu.requestAdapter();
+if (!adapter) throw new Error("未找到可用的 GPU 适配器，请检查浏览器与硬件支持。");
+const device  = await adapter.requestDevice();
+
+const canvas  = document.getElementById('c');
+const context = canvas.getContext('webgpu');
+const format  = navigator.gpu.getPreferredCanvasFormat();
+context.configure({ device, format });
+const errors = [];
+device.addEventListener("uncapturederror", e => { errors.push(e.error.message); status.textContent = "GPU 错误：" + e.error.message; });
+
+// 瓦片源：NASA GIBS 的 Blue Marble，Web 墨卡托，256×256 JPEG，地址里是 z/y/x
+const Z = 6, N = 2 ** Z, TILE = 256, MAX_TEXTURES = 16;
+const tileURL = (x, y) =>
+  `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_NextGeneration/default/GoogleMapsCompatible_Level8/${Z}/${y}/${x}.jpeg`;
+
+// 相机：center (以瓦片为单位，2 个 f32) + scale + aspect，16 字节。一张瓦片占画布内的 256 像素，CSS 缩小时等比缩小
+const camera = new Float32Array([50.3, 26.5, 2 * TILE / canvas.height, canvas.width / canvas.height]);   // 起点：成都一带（屏幕边不压在瓦片边线上）
+const cameraBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+const shader = device.createShaderModule({ code: `
+struct Camera { center : vec2f, scale : f32, aspect : f32 };
+@group(0) @binding(0) var<uniform> cam : Camera;
+@group(0) @binding(1) var<uniform> tile : vec2f;            // 这张瓦片的 (x, y)
+@group(0) @binding(2) var samp : sampler;
+@group(0) @binding(3) var tex : texture_2d<f32>;
+
+struct Out { @builtin(position) pos : vec4f, @location(0) uv : vec2f };
+
+@vertex fn vs(@builtin(vertex_index) i : u32) -> Out {
+  let corner = array(vec2f(0, 0), vec2f(1, 0), vec2f(0, 1), vec2f(0, 1), vec2f(1, 0), vec2f(1, 1));
+  let uv = corner[i];
+  let d = (tile + uv - cam.center) * cam.scale;
+  var o : Out;
+  o.pos = vec4f(d.x / cam.aspect, -d.y, 0.0, 1.0);          // 瓦片 y 向下，裁剪空间 y 向上
+  o.uv = uv;
+  return o;
+}
+@fragment fn fs(@location(0) uv : vec2f) -> @location(0) vec4f {
+  return textureSample(tex, samp, uv);
+}
+`});
+const pipeline = device.createRenderPipeline({
+  layout: 'auto',
+  vertex: { module: shader, entryPoint: 'vs' },
+  fragment: { module: shader, entryPoint: 'fs', targets: [{ format }] },
+});
+const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+
+// 瓦片缓存：key → { x, y, state: 'loading' | 'ready' | 'failed', abort, texture, tileBuffer, group, lastSeen }
+const tiles = new Map();
+const count = { requested: 0, loaded: 0, failed: 0, aborted: 0, destroyed: 0, bytes: 0 };
+let frames = 0;
+
+async function load(x, y) {
+  const key = `${x}/${y}`, abort = new AbortController();
+  const t = { x, y, state: 'loading', abort, lastSeen: frames };
+  tiles.set(key, t);
+  count.requested++;
+  try {
+    const res = await fetch(tileURL(x, y), { signal: abort.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const bitmap = await createImageBitmap(blob);
+    if (tiles.get(key) !== t) { bitmap.close(); return; }      // 解码期间已经被移出缓存
+    count.bytes += blob.size;
+    // 拷贝图片进纹理，usage 要同时带 COPY_DST 和 RENDER_ATTACHMENT
+    t.texture = device.createTexture({ size: [TILE, TILE], format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+    device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: t.texture }, [TILE, TILE]);
+    bitmap.close();
+    t.tileBuffer = device.createBuffer({ size: 8, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(t.tileBuffer, 0, new Float32Array([x, y]));
+    // bind group 建好后改不了，每张新纹理配一个新的
+    t.group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: cameraBuffer } },
+      { binding: 1, resource: { buffer: t.tileBuffer } },
+      { binding: 2, resource: sampler },
+      { binding: 3, resource: t.texture.createView() },
+    ] });
+    t.state = 'ready';
+    count.loaded++;
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    // 失败的瓦片留在缓存里标成 failed，否则下一帧又会当成缺的去请求
+    t.state = 'failed';
+    count.failed++;
+    status.textContent = `瓦片 ${key} 加载失败：${e.message}`;
+  }
+}
+
+function release(key) {
+  const t = tiles.get(key);
+  tiles.delete(key);                                          // 先从缓存拿掉，之后的帧不会再画它
+  if (t.state === 'loading') { t.abort.abort(); count.aborted++; return; }
+  if (t.state === 'failed') return;
+  t.texture.destroy();                                        // 已提交的命令用完它以后，显存才回收
+  t.tileBuffer.destroy();
+  count.destroyed++;                                          // bind group 没有 destroy，不再引用它就行
+}
+
+function visibleRange() {
+  const halfW = camera[3] / camera[2], halfH = 1 / camera[2];
+  return {
+    // 右、下边界用 ceil - 1：屏幕边正好压在瓦片边线上时，线外那一列一个像素都没露出来，不算可见
+    x0: Math.max(0, Math.floor(camera[0] - halfW)), x1: Math.min(N - 1, Math.ceil(camera[0] + halfW) - 1),
+    y0: Math.max(0, Math.floor(camera[1] - halfH)), y1: Math.min(N - 1, Math.ceil(camera[1] + halfH) - 1),
+  };
+}
+
+function update() {
+  const r = visibleRange();
+  for (let y = r.y0; y <= r.y1; y++) for (let x = r.x0; x <= r.x1; x++) {
+    const t = tiles.get(`${x}/${y}`);
+    if (t) t.lastSeen = frames; else load(x, y);
+  }
+  // 已经看不见的：还在路上的请求取消，失败的记录清掉（下次看见再试）
+  for (const [key, t] of tiles)
+    if (t.state !== 'ready' && t.lastSeen < frames) release(key);
+  // 纹理超过上限时，先释放最久没出现在画面里的
+  const ready = [...tiles].filter(([, t]) => t.state === 'ready' && t.lastSeen < frames);
+  ready.sort((a, b) => a[1].lastSeen - b[1].lastSeen);
+  let excess = [...tiles.values()].filter(t => t.state === 'ready').length - MAX_TEXTURES;
+  for (const [key] of ready) { if (excess-- <= 0) break; release(key); }
+  return r;
+}
+
+// 拖动平移：只改 camera 的 center
+let drag = null;
+canvas.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointerup', () => { drag = null; });
+canvas.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const k = 2 / (camera[2] * canvas.clientHeight);          // 屏幕 1 像素对应多少个瓦片单位
+  camera[0] = Math.min(N, Math.max(0, camera[0] - (e.clientX - drag[0]) * k));
+  camera[1] = Math.min(N, Math.max(0, camera[1] - (e.clientY - drag[1]) * k));
+  drag = [e.clientX, e.clientY];
+});
+
+function frame() {
+  frames++;
+  const r = update();
+  device.queue.writeBuffer(cameraBuffer, 0, camera);
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginRenderPass({ colorAttachments: [{
+    view: context.getCurrentTexture().createView(),
+    clearValue: { r: 0.07, g: 0.07, b: 0.09, a: 1 }, loadOp: 'clear', storeOp: 'store',
+  }] });
+  pass.setPipeline(pipeline);
+  let drawn = 0;
+  for (const t of tiles.values()) {
+    if (t.state !== 'ready' || t.lastSeen !== frames) continue;   // 没到的瓦片先空着
+    pass.setBindGroup(0, t.group);
+    pass.draw(6);
+    drawn++;
+  }
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  const visible = (r.x1 - r.x0 + 1) * (r.y1 - r.y0 + 1);
+  const resident = [...tiles.values()].filter(t => t.state === 'ready').length;
+  const pending = [...tiles.values()].filter(t => t.state === 'loading').length;
+  if (frames % 10 === 1) stats.textContent =
+    `第 ${Z} 级，可见 ${visible} 张，已画 ${drawn} 张，在路上 ${pending} 张\n` +
+    `请求 ${count.requested}，到达 ${count.loaded}，失败 ${count.failed}，取消 ${count.aborted}，下载 ${(count.bytes / 1024).toFixed(0)} KB\n` +
+    `显存里的瓦片纹理 ${resident} 张（上限 ${MAX_TEXTURES}），已 destroy ${count.destroyed} 张\n` +
+    `center (${camera[0].toFixed(2)}, ${camera[1].toFixed(2)})`;
+  requestAnimationFrame(frame);
+}
+status.textContent = "拖动地图，看右边新瓦片怎么进来、旧瓦片怎么释放。";
+window.__stats = () => ({ ...count, frames, errors, center: [camera[0], camera[1]],
+  resident: [...tiles.values()].filter(t => t.state === 'ready').length,
+  pending: [...tiles.values()].filter(t => t.state === 'loading').length, size: tiles.size, range: visibleRange() });
+window.__pan = (dx, dy) => { camera[0] += dx; camera[1] += dy; };
+requestAnimationFrame(frame);
+} catch (error) {
+  status.textContent = "无法启动：" + error.message;
+}
+</script>
