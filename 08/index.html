@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>08 · 计算着色器算 100 万个数 | webgpu-lab</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --bg: #f7f7f5; --fg: #1d1d1f; --muted: #6b6b70; --card: #ffffff; --line: #e3e3e0; --accent: #2f5bea; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #121214; --fg: #e8e8ea; --muted: #9a9aa2; --card: #1b1b1f; --line: #2c2c32; --accent: #6f8fff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 15px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  a { color: var(--accent); }
+  h1 { font-size: 1.4rem; margin: 8px 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  ol { list-style: none; padding: 0; margin: 0; }
+  li { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 0 0 12px; }
+  li p { margin: 4px 0 0; color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+  <a href="../">← 系列索引</a>
+  <h1>08 · 计算着色器算 100 万个数</h1>
+  <p class="sub">AI学WebGPU⑧：计算着色器算100万个数</p>
+  <ol>
+    <li>
+      <a href="compute-sum-min.html"><strong>GPU 求和与直方图</strong></a>
+      <p>100 万个 0 到 999 的整数在 GPU 上求总和、按每 100 一档做直方图，再和 JS 的结果逐个对照。下拉切换正确版和四种改法（去掉 barrier、去掉越界判断、每组 1 个线程、atomic&lt;f32&gt;），每个都能连跑 10 次。</p>
+    </li>
+  </ol>
+</main>
+</body>
+</html>
