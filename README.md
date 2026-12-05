@@ -16,6 +16,7 @@ https://mrpan.github.io/webgpu-lab/
 | `06/` | AI学WebGPU⑥：拖动地图时GPU在忙什么 | `pan-zoom-min.html` 平移缩放，数每帧写入 GPU 的字节 |
 | `07/` | AI学WebGPU⑦：移动地图时瓦片的加载与释放 | `tile-loading-min.html` 按需加载 NASA Blue Marble 影像瓦片，显示请求、取消、destroy 次数（需联网） |
 | `08/` | AI学WebGPU⑧：计算着色器算100万个数 | `compute-sum-min.html` GPU 求和 + 10 桶直方图，和 JS 逐个对照；可切去掉 barrier 等四种改法，各连跑 10 次 |
+| `09/` | AI学WebGPU⑨：在3D山谷里下一场雨 | `valley-rain.html` 虎跳峡一带 3D 地形上下雨，雨滴数、地形夸张、深度测试、每帧搬回 CPU 可调；地形数据 `09-valley-dem.bin`（Copernicus DEM GLO-30，512×512，署名见页脚）和页面放在同一目录 |
 
 纯静态 HTML，无构建步骤、无外部依赖，单个文件可直接复制运行。
 WebGPU 只在安全上下文（HTTPS 或 localhost）下可用，本地调试请起一个本地服务，例如：

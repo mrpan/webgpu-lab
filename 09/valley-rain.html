@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>09 · 在 3D 山谷里下一场雨 | webgpu-lab</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1c2128; color: #e8edf2; font: 14px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #panel { position: fixed; top: 12px; left: 12px; width: 236px; max-width: calc(100vw - 48px); padding: 10px 12px; background: rgba(20, 24, 30, .78); border-radius: 8px; backdrop-filter: blur(4px); }
+  #panel h1 { font-size: 15px; margin: 0 0 6px; font-weight: 600; }
+  #panel label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
+  #panel select, #panel input[type=range] { flex: 1; min-width: 0; }
+  #panel button { font: inherit; padding: 4px 10px; margin: 6px 6px 0 0; border: 1px solid #5b6b7c; border-radius: 6px; background: #2b3542; color: inherit; }
+  #panel button.on { background: #2f6fa8; border-color: #5aa0e0; }
+  #hud { margin-top: 8px; font: 12px/1.6 ui-monospace, Consolas, monospace; color: #b9c6d3; white-space: pre-wrap; }
+  #status { color: #ffcf6e; }
+  #panel details { margin-top: 6px; font-size: 12px; color: #9fb0c0; }
+  #credit { position: fixed; right: 8px; bottom: 6px; max-width: min(560px, calc(100vw - 16px)); font-size: 10px; line-height: 1.4; color: rgba(225, 232, 240, .6); text-align: right; }
+  @media (max-width: 600px) {
+    #panel { width: auto; right: 12px; top: 8px; left: 8px; padding: 6px 10px; font-size: 12px; }
+    #panel h1 { font-size: 13px; margin-bottom: 2px; }
+    #panel label { margin: 2px 0; }
+    #panel button { padding: 2px 8px; margin-top: 4px; }
+    #hud { margin-top: 4px; font-size: 11px; }
+    #credit { font-size: 8px; }
+  }
+</style>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>在 3D 山谷里下一场雨</h1>
+  <label>雨滴数 <select id="count">
+    <option value="50000">5 万</option>
+    <option value="200000">20 万</option>
+    <option value="500000">50 万</option>
+    <option value="1000000">100 万</option>
+  </select></label>
+  <label>地形夸张 <input id="exag" type="range" min="1" max="3" step="0.1" value="1.5"><span id="exagv">1.5×</span></label>
+  <label><span>深度测试</span><input id="depth" type="checkbox" checked></label>
+  <label><span>每帧搬回 CPU 再画</span><input id="cpu" type="checkbox"></label>
+  <label><span>自动环绕</span><input id="spin" type="checkbox" checked></label>
+  <button id="heavy">按住下暴雨</button><button id="reset">重新下雨</button>
+  <div id="hud"><span id="status">正在启动 WebGPU…</span></div>
+  <details><summary>说明</summary>
+    拖动旋转，滚轮或双指缩放；空格也能下暴雨。地形是虎跳峡一带约 23.7 km 见方的真实高程，雨滴下落和流动的时间都加快了很多倍。这是示意动画，不是水文模型。
+  </details>
+</div>
+<div id="credit">地形：produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.</div>
+<script type="module">
+const $ = id => document.getElementById(id);
+const status = $("status"), hud = $("hud");
+const fail = msg => { hud.innerHTML = ""; const s = document.createElement("span"); s.id = "status"; s.textContent = msg; hud.append(s); };
+
+try {
+if (!navigator.gpu) throw new Error("当前浏览器无法使用 WebGPU，请先运行第一篇的环境检测页。");
+const adapter = await navigator.gpu.requestAdapter();
+if (!adapter) throw new Error("未找到可用的 GPU 适配器，请检查浏览器与硬件支持。");
+const device = await adapter.requestDevice();
+device.addEventListener("uncapturederror", e => fail("GPU 错误：" + e.error.message));
+device.lost.then(info => fail("GPU 设备丢失：" + info.message));
+
+// ---------- 地形：512×512 个高程，单位分米 ----------
+const G = 512, EXTENT = 23.7;                       // 网格边长，地面边长（km）
+const res = await fetch("09-valley-dem.bin");
+if (!res.ok) throw new Error("地形数据加载失败：" + res.status);
+const dm = new Uint16Array(await res.arrayBuffer());
+const heights = new Float32Array(G * G);
+let hmin = Infinity, hmax = -Infinity;
+for (let i = 0; i < dm.length; i++) { const h = dm[i] / 10; heights[i] = h; if (h < hmin) hmin = h; if (h > hmax) hmax = h; }
+
+const heightBuf = device.createBuffer({ size: heights.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+device.queue.writeBuffer(heightBuf, 0, heights);
+const wetBuf = device.createBuffer({ size: G * G * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+
+// 三角形索引：每个格子两个三角形
+const idx = new Uint32Array((G - 1) * (G - 1) * 6);
+for (let j = 0, k = 0; j < G - 1; j++) for (let i = 0; i < G - 1; i++) {
+  const a = j * G + i, b = a + 1, c = a + G, d = c + 1;
+  idx.set([a, c, b, b, c, d], k); k += 6;
+}
+const idxBuf = device.createBuffer({ size: idx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+device.queue.writeBuffer(idxBuf, 0, idx);
+
+// ---------- 雨滴：每颗 32 字节，计算着色器和渲染共用这一块 buffer ----------
+const MAX_DROPS = 1_000_000, DROP_BYTES = 32;
+const dropBuf = device.createBuffer({ size: MAX_DROPS * DROP_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+function resetRain() {
+  const init = new Float32Array(MAX_DROPS * 8);      // pos.xyz, life, vel.xyz, state
+  for (let i = 0; i < MAX_DROPS; i++) init[i * 8 + 3] = Math.random() * 3;   // state 0：等一会儿再落
+  device.queue.writeBuffer(dropBuf, 0, init);
+  device.queue.writeBuffer(wetBuf, 0, new Uint32Array(G * G));
+}
+resetRain();
+
+// 每帧更新的 uniform：128 字节
+const uni = new ArrayBuffer(128), uf = new Float32Array(uni), uu = new Uint32Array(uni);
+const uniBuf = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+const common = /* wgsl */`
+struct U {
+  viewProj : mat4x4f,
+  camPos : vec3f, dt : f32,
+  sun : vec3f, extent : f32,
+  hmin : f32, exag : f32, heavy : f32, time : f32,
+  viewport : vec2f, count : u32, frame : u32,
+};
+struct Drop { pos : vec3f, life : f32, vel : vec3f, state : f32 };
+const G = ${G};
+@group(0) @binding(0) var<uniform> u : U;
+
+fn cellH(i : i32, j : i32) -> f32 {
+  let ii = clamp(i, 0, G - 1); let jj = clamp(j, 0, G - 1);
+  return (heights[jj * G + ii] - u.hmin) * 0.001 * u.exag;     // 米 → km，再乘夸张
+}
+fn toGrid(p : vec2f) -> vec2f { return (p / u.extent + 0.5) * f32(G - 1); }
+fn hAt(p : vec2f) -> f32 {                                     // 双线性插值的地面高度
+  let g = toGrid(p); let f = fract(g); let i = vec2i(floor(g));
+  let a = cellH(i.x, i.y); let b = cellH(i.x + 1, i.y);
+  let c = cellH(i.x, i.y + 1); let d = cellH(i.x + 1, i.y + 1);
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+`;
+
+const computeCode = common + /* wgsl */`
+@group(0) @binding(1) var<storage, read> heights : array<f32>;
+@group(0) @binding(2) var<storage, read_write> drops : array<Drop>;
+@group(0) @binding(3) var<storage, read_write> wet : array<atomic<u32>>;
+
+var<private> rng : u32;
+fn pcg(v : u32) -> u32 { let s = v * 747796405u + 2891336453u; let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
+fn rnd() -> f32 { rng = pcg(rng); return f32(rng) / 4294967296.0; }
+
+fn spawn() -> Drop {                                         // 从山顶上空随机位置开始落
+  var d : Drop;
+  let top = (${(hmax - hmin).toFixed(1)} * 0.001) * u.exag;
+  d.pos = vec3f((rnd() - 0.5) * u.extent, top + 1.0 + rnd() * 3.0, (rnd() - 0.5) * u.extent);
+  d.vel = vec3f(0.35, -3.0 * (1.0 + u.heavy * 0.3), 0.15);   // 一点斜风，km/s（时间加速了）
+  d.state = 1.0; d.life = 0.0;
+  return d;
+}
+fn outside(p : vec2f) -> bool { return any(abs(p) > vec2f(u.extent * 0.5)); }
+
+@compute @workgroup_size(256)
+fn decay(@builtin(global_invocation_id) gid : vec3u) {       // 湿度每帧淡掉一点
+  let i = gid.x; if (i >= u32(G * G)) { return; }
+  let w = atomicLoad(&wet[i]);
+  atomicStore(&wet[i], w - (w >> 6u) - min(w, 1u));
+}
+
+@compute @workgroup_size(256)
+fn step(@builtin(global_invocation_id) gid : vec3u) {        // 一个线程管一颗雨滴
+  let i = gid.x; if (i >= u.count) { return; }
+  rng = pcg(i ^ pcg(u.frame));
+  var d = drops[i];
+  let dt = u.dt;
+  if (d.state < 0.5) {                                         // 0：等待
+    d.life -= dt * (1.0 + u.heavy * 20.0);
+    if (d.life <= 0.0) { d = spawn(); }
+  } else if (d.state < 1.5) {                                  // 1：在空中下落
+    d.pos += d.vel * dt;
+    if (outside(d.pos.xz)) { d.state = 0.0; d.life = rnd() * 3.0; }
+    else {
+      let h = hAt(d.pos.xz);
+      if (d.pos.y <= h) {                                       // 落地，改成顺坡流
+        d.state = 2.0; d.pos.y = h;
+        d.vel = vec3f(d.vel.x * 0.1, 0.0, d.vel.z * 0.1);
+        d.life = 6.0 + rnd() * 6.0;
+      }
+    }
+  } else {                                                     // 2：顺坡往低处流
+    let e = u.extent / f32(G - 1);
+    let p = d.pos.xz;
+    let grad = vec2f(hAt(p + vec2f(e, 0.0)) - hAt(p - vec2f(e, 0.0)),
+                     hAt(p + vec2f(0.0, e)) - hAt(p - vec2f(0.0, e))) / (2.0 * e);
+    var v = d.vel.xz * exp(-4.0 * dt) - grad * 6.0 * dt;       // 摩擦 + 沿坡度加速
+    let sp = length(v); if (sp > 1.5) { v *= 1.5 / sp; }
+    let q = p + v * dt;
+    d.pos = vec3f(q.x, hAt(q), q.y);
+    d.vel = vec3f(v.x, 0.0, v.y);
+    d.life -= dt;
+    if (d.life <= 0.0 || outside(q)) { d.state = 0.0; d.life = rnd() * 3.0; }
+    else {
+      let g = vec2i(round(toGrid(q)));
+      atomicAdd(&wet[g.y * G + g.x], 1u);                        // 流过的格子记一笔
+    }
+  }
+  drops[i] = d;
+}
+`;
+
+const terrainCode = common + /* wgsl */`
+@group(0) @binding(1) var<storage, read> heights : array<f32>;
+@group(0) @binding(3) var<storage, read> wet : array<u32>;
+struct VOut { @builtin(position) pos : vec4f, @location(0) world : vec3f, @location(1) n : vec3f, @location(2) hm : f32, @location(3) w : f32 };
+
+@vertex fn vs(@builtin(vertex_index) vi : u32) -> VOut {
+  let i = i32(vi % u32(G)); let j = i32(vi / u32(G));
+  let e = u.extent / f32(G - 1);
+  let world = vec3f((f32(i) / f32(G - 1) - 0.5) * u.extent, cellH(i, j), (f32(j) / f32(G - 1) - 0.5) * u.extent);
+  let n = normalize(vec3f(cellH(i - 1, j) - cellH(i + 1, j), 2.0 * e, cellH(i, j - 1) - cellH(i, j + 1)));
+  var o : VOut;
+  o.pos = u.viewProj * vec4f(world, 1.0);
+  o.world = world; o.n = n;
+  o.hm = heights[j * G + i];
+  o.w = smoothstep(3.0, 9.0, log2(1.0 + f32(wet[j * G + i])));
+  return o;
+}
+
+@fragment fn fs(in : VOut) -> @location(0) vec4f {
+  let n = normalize(in.n); let hm = in.hm;
+  var c = mix(vec3f(0.19, 0.30, 0.17), vec3f(0.27, 0.38, 0.20), smoothstep(1600.0, 2600.0, hm));
+  c = mix(c, vec3f(0.42, 0.38, 0.32), smoothstep(3000.0, 4000.0, hm));
+  c = mix(c, vec3f(0.55, 0.53, 0.50), smoothstep(3900.0, 4500.0, hm));
+  let steep = 1.0 - n.y;
+  c = mix(c, vec3f(0.40, 0.37, 0.33), smoothstep(0.35, 0.6, steep) * 0.6);
+  c = mix(c, vec3f(0.90, 0.93, 0.97), smoothstep(4700.0, 5000.0, hm) * (1.0 - smoothstep(0.45, 0.7, steep)));
+  let diff = max(dot(n, u.sun), 0.0);
+  var col = c * (0.32 + 0.8 * diff);
+  col = mix(col, vec3f(0.30, 0.66, 0.95), in.w * 0.75) + vec3f(0.05, 0.18, 0.32) * in.w;
+  let f = 1.0 - exp(-distance(u.camPos, in.world) * 0.018);
+  col = mix(col, vec3f(0.33, 0.38, 0.45), f * 0.7);
+  return vec4f(col, 1.0);
+}
+`;
+
+const rainCode = common + /* wgsl */`
+@group(0) @binding(1) var<storage, read> heights : array<f32>;
+@group(0) @binding(2) var<storage, read> drops : array<Drop>;
+struct VOut { @builtin(position) pos : vec4f, @location(0) col : vec4f };
+
+@vertex fn vs(@builtin(vertex_index) vi : u32, @builtin(instance_index) ii : u32) -> VOut {
+  var o : VOut;
+  let d = drops[ii];
+  if (d.state < 0.5) { o.pos = vec4f(2.0, 2.0, 2.0, 1.0); return o; }   // 还没落的不画
+  var a : vec3f; var b : vec3f; var px : f32;
+  if (d.state < 1.5) {                                          // 空中：沿速度拉一道细线
+    a = d.pos; b = d.pos - d.vel * 0.06; px = 1.2;
+    o.col = vec4f(0.75, 0.84, 0.95, 0.45);
+  } else {                                                      // 地上：顺着流向的一小段
+    let up = vec3f(0.0, 0.012, 0.0);
+    a = d.pos + up; b = d.pos + up - d.vel * 0.05 - vec3f(0.004, 0.0, 0.0); px = 1.8;
+    o.col = vec4f(0.35, 0.75, 1.0, 0.55);
+  }
+  let ca = u.viewProj * vec4f(a, 1.0); let cb = u.viewProj * vec4f(b, 1.0);
+  let sa = ca.xy / ca.w * u.viewport; let sb = cb.xy / cb.w * u.viewport;
+  var dir = sb - sa; if (length(dir) < 1e-4) { dir = vec2f(1.0, 0.0); }
+  let side = normalize(vec2f(-dir.y, dir.x)) * px / u.viewport;
+  let corner = array<vec2f, 6>(vec2f(0, -1), vec2f(0, 1), vec2f(1, -1), vec2f(1, -1), vec2f(0, 1), vec2f(1, 1))[vi];
+  let c = select(ca, cb, corner.x > 0.5);
+  o.pos = vec4f(c.xy + side * corner.y * c.w, c.z, c.w);
+  return o;
+}
+@fragment fn fs(in : VOut) -> @location(0) vec4f { return in.col; }
+`;
+
+// ---------- 管线 ----------
+const canvas = $("c"), ctx = canvas.getContext("webgpu");
+const format = navigator.gpu.getPreferredCanvasFormat();
+ctx.configure({ device, format, alphaMode: "opaque" });
+
+const cMod = device.createShaderModule({ code: computeCode });
+const decayPipe = device.createComputePipeline({ layout: "auto", compute: { module: cMod, entryPoint: "decay" } });
+const stepPipe = device.createComputePipeline({ layout: "auto", compute: { module: cMod, entryPoint: "step" } });
+const tMod = device.createShaderModule({ code: terrainCode });
+const rMod = device.createShaderModule({ code: rainCode });
+
+function makePipes(depthOn) {
+  const ds = w => ({ format: "depth24plus", depthWriteEnabled: depthOn && w, depthCompare: depthOn ? "less" : "always" });
+  const terrain = device.createRenderPipeline({
+    layout: "auto", vertex: { module: tMod, entryPoint: "vs" },
+    fragment: { module: tMod, entryPoint: "fs", targets: [{ format }] },
+    primitive: { topology: "triangle-list" }, depthStencil: ds(true),
+  });
+  const add = { color: { srcFactor: "src-alpha", dstFactor: "one" }, alpha: { srcFactor: "zero", dstFactor: "one" } };
+  const rain = device.createRenderPipeline({
+    layout: "auto", vertex: { module: rMod, entryPoint: "vs" },
+    fragment: { module: rMod, entryPoint: "fs", targets: [{ format, blend: add }] },
+    primitive: { topology: "triangle-list" }, depthStencil: ds(false),
+  });
+  return { terrain, rain,
+    terrainBG: device.createBindGroup({ layout: terrain.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: uniBuf } }, { binding: 1, resource: { buffer: heightBuf } }, { binding: 3, resource: { buffer: wetBuf } }] }),
+    rainBG: device.createBindGroup({ layout: rain.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: uniBuf } }, { binding: 2, resource: { buffer: dropBuf } }] }),
+  };
+}
+const pipes = { true: makePipes(true), false: makePipes(false) };
+const decayBG = device.createBindGroup({ layout: decayPipe.getBindGroupLayout(0), entries: [
+  { binding: 3, resource: { buffer: wetBuf } }] });
+const stepBG = device.createBindGroup({ layout: stepPipe.getBindGroupLayout(0), entries: [
+  { binding: 0, resource: { buffer: uniBuf } }, { binding: 1, resource: { buffer: heightBuf } },
+  { binding: 2, resource: { buffer: dropBuf } }, { binding: 3, resource: { buffer: wetBuf } }] });
+
+let depthTex = null;
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width === w && canvas.height === h && depthTex) return;
+  canvas.width = w; canvas.height = h;
+  depthTex?.destroy();
+  depthTex = device.createTexture({ size: [w, h], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+}
+
+// ---------- 相机：环绕山谷 ----------
+const cam = { yaw: -0.8, pitch: 0.4, dist: 25 };
+const qs = new URLSearchParams(location.search);            // 录屏用：?yaw=&pitch=&dist=&spin=0
+for (const k of ["yaw", "pitch", "dist"]) if (qs.has(k)) cam[k] = +qs.get(k);
+if (qs.get("spin") === "0") $("spin").checked = false;
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const norm = a => { const l = Math.hypot(...a); return a.map(x => x / l); };
+function viewProj(aspect) {
+  const target = [0, 1.2, 0];
+  const dist = cam.dist * Math.max(1, 1.1 / aspect);         // 竖屏时拉远，整块山谷都在画面里
+  const eye = [target[0] + dist * Math.cos(cam.pitch) * Math.sin(cam.yaw), target[1] + dist * Math.sin(cam.pitch), target[2] + dist * Math.cos(cam.pitch) * Math.cos(cam.yaw)];
+  const z = norm(sub(eye, target)), x = norm(cross([0, 1, 0], z)), y = cross(z, x);
+  const V = [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1];
+  const f = 1 / Math.tan(Math.PI / 8), near = 0.05, far = 300;            // 视角 45°，深度映射到 0~1
+  const P = [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, far / (near - far), -1, 0, 0, near * far / (near - far), 0];
+  const M = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) M[c * 4 + r] += P[k * 4 + r] * V[c * 4 + k];
+  return { M, eye };
+}
+
+const pointers = new Map(); let pinch = 0;
+canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, [e.clientX, e.clientY]); $("spin").checked = false; });
+canvas.addEventListener("pointermove", e => {
+  if (!pointers.has(e.pointerId)) return;
+  const [px, py] = pointers.get(e.pointerId); pointers.set(e.pointerId, [e.clientX, e.clientY]);
+  if (pointers.size === 1) {
+    cam.yaw -= (e.clientX - px) * 0.005;
+    cam.pitch = Math.min(1.45, Math.max(0.05, cam.pitch + (e.clientY - py) * 0.005));
+  } else if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()]; const d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (pinch) cam.dist = Math.min(80, Math.max(6, cam.dist * pinch / d)); pinch = d;
+  }
+});
+const up = e => { pointers.delete(e.pointerId); pinch = 0; };
+canvas.addEventListener("pointerup", up); canvas.addEventListener("pointercancel", up);
+canvas.addEventListener("wheel", e => { e.preventDefault(); cam.dist = Math.min(80, Math.max(6, cam.dist * Math.exp(e.deltaY * 0.001))); }, { passive: false });
+
+// ---------- 控件 ----------
+const small = matchMedia("(max-width: 600px)").matches;
+$("count").value = small ? "50000" : "200000";
+let heavy = 0;
+const heavyBtn = $("heavy");
+const setHeavy = on => { heavy = on ? 1 : 0; heavyBtn.classList.toggle("on", on); };
+heavyBtn.addEventListener("pointerdown", () => setHeavy(true));
+for (const ev of ["pointerup", "pointerleave", "pointercancel"]) heavyBtn.addEventListener(ev, () => setHeavy(false));
+addEventListener("keydown", e => { if (e.code === "Space") { e.preventDefault(); setHeavy(true); } });
+addEventListener("keyup", e => { if (e.code === "Space") setHeavy(false); });
+$("reset").addEventListener("click", resetRain);
+$("exag").addEventListener("input", () => $("exagv").textContent = (+$("exag").value).toFixed(1) + "×");
+
+// ---------- 每帧 ----------
+let staging = null, frame = 0, last = performance.now();
+const intervals = [], trips = [];
+const avg = a => a.reduce((s, x) => s + x, 0) / Math.max(1, a.length);
+
+function encodeCompute(enc, count) {
+  const cp = enc.beginComputePass();
+  cp.setPipeline(decayPipe); cp.setBindGroup(0, decayBG); cp.dispatchWorkgroups(Math.ceil(G * G / 256));
+  cp.setPipeline(stepPipe); cp.setBindGroup(0, stepBG); cp.dispatchWorkgroups(Math.ceil(count / 256));
+  cp.end();
+}
+function encodeRender(enc, count) {
+  const p = pipes[$("depth").checked];
+  const pass = enc.beginRenderPass({
+    colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.33, g: 0.38, b: 0.45, a: 1 }, loadOp: "clear", storeOp: "store" }],
+    depthStencilAttachment: { view: depthTex.createView(), depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "store" },
+  });
+  pass.setPipeline(p.terrain); pass.setBindGroup(0, p.terrainBG); pass.setIndexBuffer(idxBuf, "uint32"); pass.drawIndexed(idx.length);
+  pass.setPipeline(p.rain); pass.setBindGroup(0, p.rainBG); pass.draw(6, count);
+  pass.end();
+}
+
+async function tick(now) {
+  resize();
+  const dtReal = (now - last) / 1000; last = now;
+  intervals.push(dtReal * 1000); if (intervals.length > 30) intervals.shift();
+  const dt = Math.min(dtReal, 1 / 30);
+  if ($("spin").checked) cam.yaw += dt * 0.08;
+  const count = +$("count").value;
+  const { M, eye } = viewProj(canvas.width / canvas.height);
+  uf.set(M, 0); uf.set(eye, 16); uf[19] = dt;
+  uf.set(norm([-0.55, 0.6, 0.5]), 20); uf[23] = EXTENT;
+  uf[24] = hmin; uf[25] = +$("exag").value; uf[26] = heavy; uf[27] = now / 1000;
+  uf[28] = canvas.width; uf[29] = canvas.height; uu[30] = count; uu[31] = frame++;
+  device.queue.writeBuffer(uniBuf, 0, uni);
+
+  const enc = device.createCommandEncoder();
+  encodeCompute(enc, count);
+  let trip = null;
+  if ($("cpu").checked) {
+    // 对照：算完先把所有雨滴搬回 CPU，再原样传回 GPU，然后才画
+    const bytes = count * DROP_BYTES;
+    staging ??= device.createBuffer({ size: MAX_DROPS * DROP_BYTES, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    enc.copyBufferToBuffer(dropBuf, 0, staging, 0, bytes);
+    device.queue.submit([enc.finish()]);
+    const t0 = performance.now();
+    await staging.mapAsync(GPUMapMode.READ, 0, bytes);
+    const copy = new Float32Array(staging.getMappedRange(0, bytes)).slice();
+    staging.unmap();
+    device.queue.writeBuffer(dropBuf, 0, copy);
+    trip = performance.now() - t0;
+    const enc2 = device.createCommandEncoder();
+    encodeRender(enc2, count);
+    device.queue.submit([enc2.finish()]);
+  } else {
+    encodeRender(enc, count);
+    device.queue.submit([enc.finish()]);
+  }
+  trips.push(trip); if (trips.length > 30) trips.shift();
+
+  if (frame % 15 === 0) {
+    const ms = avg(intervals), t = trips.filter(x => x !== null);
+    const mb = (count * DROP_BYTES / 1e6).toFixed(1);
+    hud.textContent = `帧间隔 ${ms.toFixed(1)} ms（约 ${Math.round(1000 / ms)} 帧/秒）\n` +
+      `雨滴 ${count.toLocaleString()} 颗，数据 ${mb} MB\n` +
+      (t.length ? `每帧往返 CPU：${avg(t).toFixed(1)} ms，搬运 ${mb}×2 MB` : `雨滴数据一直留在 GPU 里`);
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+} catch (e) { fail(e.message); console.error(e); }
+</script>
+</html>
