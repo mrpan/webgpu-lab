@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11 · 给山谷加平行光、点光源和聚光灯 | webgpu-lab</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #10141a; color: #e8edf2; font: 14px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  canvas.aim { cursor: crosshair; }
+  #panel { position: fixed; top: 12px; left: 12px; width: 280px; max-width: calc(100vw - 48px); max-height: calc(100vh - 24px); overflow-y: auto; box-sizing: border-box; padding: 10px 12px; background: rgba(20, 24, 30, .8); border-radius: 8px; backdrop-filter: blur(4px); }
+  #panel h1 { font-size: 15px; margin: 0 0 6px; font-weight: 600; }
+  #panel h2 { font-size: 13px; margin: 10px 0 2px; font-weight: 600; color: #cfd9e3; border-top: 1px solid #3a4552; padding-top: 6px; }
+  #panel label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 5px 0; }
+  #panel select, #panel input[type=range] { flex: 1; min-width: 0; max-width: 140px; }
+  #panel .v { width: 42px; text-align: right; font: 12px ui-monospace, Consolas, monospace; color: #b9c6d3; }
+  #hud { margin-top: 8px; font: 12px/1.6 ui-monospace, Consolas, monospace; color: #b9c6d3; white-space: pre-wrap; }
+  #status { color: #ffcf6e; }
+  #panel details { margin-top: 6px; font-size: 12px; color: #9fb0c0; }
+  #panel details#lab { font-size: 13px; color: inherit; border-top: 1px solid #3a4552; padding-top: 4px; }
+  #panel details#lab summary, #panel details.grp summary { color: #9fb0c0; font-size: 12px; }
+  #credit { position: fixed; right: 8px; bottom: 6px; max-width: min(560px, calc(100vw - 16px)); font-size: 10px; line-height: 1.4; color: rgba(225, 232, 240, .55); text-align: right; }
+  #credit summary { list-style: none; cursor: pointer; }
+  #credit summary::-webkit-details-marker { display: none; }
+  #credit summary u { text-underline-offset: 2px; }
+  #credit p { margin: 4px 0 0; }
+  @media (max-width: 600px) {
+    #panel { width: auto; right: 12px; top: 8px; left: 8px; max-height: 52vh; padding: 6px 10px; font-size: 12px; }
+    #panel h1 { font-size: 13px; margin-bottom: 2px; }
+    #panel label { margin: 2px 0; }
+    #hud { margin-top: 4px; font-size: 11px; }
+    #credit { font-size: 8px; }
+  }
+</style>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>给山谷加平行光、点光源和聚光灯</h1>
+  <label>场景 <select id="preset">
+    <option value="night">月夜三光</option>
+    <option value="day">白天（第 9、10 篇的光照）</option>
+    <option value="gis">GIS 山体阴影 315° / 45°</option>
+    <option value="point">只看点光源</option>
+    <option value="spot">只看聚光灯</option>
+  </select></label>
+  <label><span>自动环绕</span><input id="spin" type="checkbox" checked></label>
+
+  <h2>平行光（太阳 / 月亮）</h2>
+  <label><span>开</span><input id="sunOn" type="checkbox"></label>
+  <label>方位角 <input id="az" type="range" min="0" max="360" step="1"><span class="v" id="azv"></span></label>
+  <label>高度角 <input id="alt" type="range" min="2" max="90" step="1"><span class="v" id="altv"></span></label>
+  <label>亮度 <input id="sunI" type="range" min="0" max="1.2" step="0.01"><span class="v" id="sunIv"></span></label>
+
+  <h2>点光源（村镇的灯、灯球）</h2>
+  <label><span>村镇的灯（OSM 村镇点）</span><input id="villages" type="checkbox"></label>
+  <label><span>灯球（沿金沙江移动）</span><input id="ball" type="checkbox"></label>
+  <label>灯球位置 <input id="ballS" type="range" min="0" max="32" step="0.05"><span class="v" id="ballSv"></span></label>
+  <label>灯球离地 <input id="ballH" type="range" min="0.05" max="1.5" step="0.01"><span class="v" id="ballHv"></span></label>
+  <label>照多远 <input id="range" type="range" min="0.3" max="4" step="0.05"><span class="v" id="rangev"></span></label>
+  <label>衰减 <select id="atten">
+    <option value="2">平方反比</option>
+    <option value="1">线性</option>
+    <option value="0">不衰减</option>
+  </select></label>
+
+  <h2>聚光灯（直升机探照灯）</h2>
+  <label><span>开</span><input id="heli" type="checkbox"></label>
+  <label><span>点地形，照向那里</span><input id="aim" type="checkbox"></label>
+  <label>内锥角 <input id="inner" type="range" min="1" max="40" step="0.5"><span class="v" id="innerv"></span></label>
+  <label>外锥角 <input id="outer" type="range" min="1.5" max="40" step="0.5"><span class="v" id="outerv"></span></label>
+
+  <div id="hud"><span id="status">正在启动 WebGPU…</span></div>
+  <details id="lab"><summary>对照实验</summary>
+    <label>地表 <select id="material">
+      <option value="color">按海拔着色</option>
+      <option value="white">白模</option>
+      <option value="normal">法线色图</option>
+    </select></label>
+    <label>地形夸张 <input id="exag" type="range" min="1" max="3" step="0.1"><span class="v" id="exagv"></span></label>
+    <label><span>高光压缩</span><input id="tonemap" type="checkbox"></label>
+    <label>光源结构体 <select id="layout">
+      <option value="aligned">按 16 字节对齐排字段</option>
+      <option value="naive">模拟未对齐</option>
+    </select></label>
+    <label>额外加灯 <select id="extra">
+      <option value="0">不加</option>
+      <option value="200">200 盏</option>
+      <option value="1000">1000 盏</option>
+    </select></label>
+    <label><span>显示灯的位置</span><input id="markers" type="checkbox"></label>
+  </details>
+  <details><summary>说明</summary>
+    拖动旋转，滚轮或双指缩放。地形是虎跳峡一带约 23.7 km 见方的真实高程；村镇的灯取自 OpenStreetMap 的村镇点，一个点一盏灯，直升机沿 OSM 里的金沙江河道飞。灯的亮度和照射范围都放大了很多倍，真实的路灯只照几十米。这里没有做阴影，灯光会「穿过」山脊照到另一边朝向它的坡。<br>
+    模拟未对齐：着色器里光源结构体按「位置、颜色、朝向、范围、两个锥角」的顺序声明，JS 却把这 12 个数紧挨着写进 buffer。WGSL 里 vec3f 按 16 字节对齐，两边算出来的偏移对不上。
+  </details>
+</div>
+<details id="credit"><summary>地形 Copernicus DEM GLO-30 · 村镇、河道 © OpenStreetMap contributors · <u>许可</u></summary><p>地形：produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.</p><p>村镇点、金沙江河道：© OpenStreetMap contributors，ODbL 许可。</p></details>
+<script type="module">
+import { createValleyLight } from "./11-valley-light.js";
+const $ = id => document.getElementById(id);
+const hud = $("hud");
+const fail = msg => { hud.innerHTML = ""; const s = document.createElement("span"); s.id = "status"; s.textContent = msg; hud.append(s); };
+const qs = new URLSearchParams(location.search);   // 录屏、复现用：?preset=&yaw=&pitch=&dist=&tx=&ty=&tz=&spin=0
+
+try {
+if (!navigator.gpu) throw new Error("当前浏览器无法使用 WebGPU，请先运行第一篇的环境检测页。");
+const adapter = await navigator.gpu.requestAdapter();
+if (!adapter) throw new Error("未找到可用的 GPU 适配器，请检查浏览器与硬件支持。");
+const device = await adapter.requestDevice();
+const errors = [];
+device.addEventListener("uncapturederror", e => { errors.push(e.error.message); fail("GPU 错误：" + e.error.message); });
+device.lost.then(info => fail("GPU 设备丢失：" + info.message));
+
+const [demRes, osmRes] = await Promise.all([fetch("09-valley-dem.bin"), fetch("11-valley-osm.json")]);   // 地形和第 9、10 篇同一份
+if (!demRes.ok || !osmRes.ok) throw new Error("数据加载失败：" + demRes.status + " / " + osmRes.status);
+const small = matchMedia("(max-width: 600px)").matches;
+const canvas = $("c"), ctx = canvas.getContext("webgpu");
+const format = navigator.gpu.getPreferredCanvasFormat();
+ctx.configure({ device, format, alphaMode: "opaque" });
+const vl = await createValleyLight({ device, format, dem: await demRes.arrayBuffer(), osm: await osmRes.json() });
+const { opt } = vl;
+$("ballS").max = vl.riverLen.toFixed(1);
+
+// ---------- 场景预设 ----------
+const NIGHT = { clear: [0.02, 0.03, 0.06], fog: [0.02, 0.03, 0.06], fogK: 0.02, ambient: 0.08, ambCol: [0.55, 0.65, 1.0], cam: { yaw: -0.8, pitch: 0.6, dist: 14, tx: -2, ty: 0.6, tz: 0.8 } };
+const MOON = { on: true, az: 135, alt: 35, color: [0.6, 0.72, 1.0] };
+const PRESETS = {
+  night: { ...NIGHT, sun: { ...MOON, intensity: 0.4 }, villages: true, ball: true, heli: true, material: "color" },
+  day:   { clear: [0.33, 0.38, 0.45], fog: [0.33, 0.38, 0.45], fogK: 0.018, ambient: 0.32, ambCol: [1, 1, 1],
+           sun: { on: true, az: 225, alt: 40, color: [1, 0.97, 0.92], intensity: 0.8 }, villages: false, ball: false, heli: false, material: "color" },
+  gis:   { clear: [0.6, 0.62, 0.65], fog: [0.6, 0.62, 0.65], fogK: 0, ambient: 0, ambCol: [1, 1, 1],
+           sun: { on: true, az: 315, alt: 45, color: [1, 1, 1], intensity: 1.0 }, villages: false, ball: false, heli: false, material: "white" },
+  point: { ...NIGHT, sun: { ...MOON, intensity: 0.1 }, villages: true, ball: true, heli: false, material: "color" },
+  spot:  { ...NIGHT, sun: { ...MOON, intensity: 0.1 }, villages: false, ball: false, heli: true, material: "color" },
+};
+function applyPreset(name) {
+  const p = PRESETS[name];
+  Object.assign(opt, { clear: p.clear, fog: p.fog, fogK: p.fogK, ambient: p.ambient, ambCol: p.ambCol, material: p.material });
+  Object.assign(opt.sun, p.sun);
+  if (p.cam && !camFromUrl) Object.assign(opt.cam, p.cam);
+  opt.villages.on = p.villages; opt.ball.on = p.ball; opt.heli.on = p.heli;
+  toUI();
+}
+
+// ---------- 控件 ----------
+const fmt = { az: v => v + "°", alt: v => v + "°", sunI: v => (+v).toFixed(2), ballS: v => (+v).toFixed(1) + "km", ballH: v => Math.round(v * 1000) + "m",
+  range: v => (+v).toFixed(1) + "km", inner: v => v + "°", outer: v => v + "°", exag: v => (+v).toFixed(1) + "×" };
+function toUI() {
+  $("sunOn").checked = opt.sun.on; $("az").value = opt.sun.az; $("alt").value = opt.sun.alt; $("sunI").value = opt.sun.intensity;
+  $("villages").checked = opt.villages.on; $("ball").checked = opt.ball.on; $("ballS").value = opt.ball.s; $("ballH").value = opt.ball.height;
+  $("range").value = opt.villages.range; $("atten").value = opt.atten;
+  $("heli").checked = opt.heli.on; $("inner").value = opt.heli.inner; $("outer").value = opt.heli.outer;
+  $("material").value = opt.material; $("exag").value = opt.exag; $("tonemap").checked = opt.tonemap;
+  $("layout").value = opt.layout; $("extra").value = opt.extraLights; $("markers").checked = opt.markers;
+  for (const k in fmt) $(k + "v").textContent = fmt[k]($(k).value);
+}
+function fromUI(e) {
+  opt.sun.on = $("sunOn").checked; opt.sun.az = +$("az").value; opt.sun.alt = +$("alt").value; opt.sun.intensity = +$("sunI").value;
+  opt.villages.on = $("villages").checked; opt.ball.on = $("ball").checked; opt.ball.s = +$("ballS").value; opt.ball.height = +$("ballH").value;
+  opt.villages.range = +$("range").value; opt.ball.range = opt.villages.range * 2; opt.atten = +$("atten").value;
+  opt.heli.on = $("heli").checked;
+  let inner = +$("inner").value, outer = +$("outer").value;             // glTF 规定内锥角要比外锥角小，这里至少差 0.5°
+  if (inner > outer - 0.5) { if (e?.target?.id === "inner") outer = inner + 0.5; else inner = outer - 0.5; $("inner").value = inner; $("outer").value = outer; }
+  opt.heli.inner = inner; opt.heli.outer = outer;
+  if (!$("aim").checked) opt.heli.aim = null;
+  canvas.classList.toggle("aim", $("aim").checked);
+  opt.material = $("material").value; opt.exag = +$("exag").value; opt.tonemap = $("tonemap").checked;
+  opt.layout = $("layout").value; opt.extraLights = +$("extra").value; opt.markers = $("markers").checked;
+  for (const k in fmt) $(k + "v").textContent = fmt[k]($(k).value);
+}
+for (const el of $("panel").querySelectorAll("input, select")) if (el.id !== "preset" && el.id !== "spin") el.addEventListener("input", fromUI);
+$("preset").addEventListener("input", () => applyPreset($("preset").value));
+
+const camFromUrl = ["yaw", "pitch", "dist", "tx", "ty", "tz"].some(k => qs.has(k));
+const preset = qs.get("preset") || "night";
+$("preset").value = preset; applyPreset(preset);
+for (const k of ["yaw", "pitch", "dist", "tx", "ty", "tz"]) if (qs.has(k)) opt.cam[k] = +qs.get(k);
+if (qs.get("spin") === "0") $("spin").checked = false;
+
+// ---------- 拖动 / 缩放 / 点地形 ----------
+const cam = opt.cam, pointers = new Map(); let pinch = 0, downAt = null;
+canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, [e.clientX, e.clientY]); downAt = [e.clientX, e.clientY]; $("spin").checked = false; });
+canvas.addEventListener("pointermove", e => {
+  if (!pointers.has(e.pointerId)) return;
+  const [px, py] = pointers.get(e.pointerId); pointers.set(e.pointerId, [e.clientX, e.clientY]);
+  if (pointers.size === 1) {
+    cam.yaw -= (e.clientX - px) * 0.005;
+    cam.pitch = Math.min(1.45, Math.max(0.05, cam.pitch + (e.clientY - py) * 0.005));
+  } else if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()]; const d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (pinch) cam.dist = Math.min(80, Math.max(3, cam.dist * pinch / d)); pinch = d;
+  }
+});
+const up = e => {
+  pointers.delete(e.pointerId); pinch = 0;
+  if (e.type === "pointerup" && downAt && Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) < 5 && $("aim").checked) {
+    const r = canvas.getBoundingClientRect();
+    const p = vl.pick((e.clientX - r.left) / r.width * 2 - 1, 1 - (e.clientY - r.top) / r.height * 2, r.width / r.height);
+    if (p) { opt.heli.aim = p; if (!opt.heli.on) { opt.heli.on = true; $("heli").checked = true; } }
+  }
+  downAt = null;
+};
+canvas.addEventListener("pointerup", up); canvas.addEventListener("pointercancel", up);
+canvas.addEventListener("wheel", e => { e.preventDefault(); cam.dist = Math.min(80, Math.max(3, cam.dist * Math.exp(e.deltaY * 0.001))); }, { passive: false });
+
+// ---------- 每帧 ----------
+let last = performance.now(), n = 0, time = 0;
+const intervals = [];
+const avg = a => a.reduce((s, x) => s + x, 0) / Math.max(1, a.length);
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, small ? 1.5 : 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+function tick(now) {
+  resize();
+  const dt = Math.min((now - last) / 1000, 1 / 20); last = now;
+  intervals.push(dt * 1000); if (intervals.length > 30) intervals.shift();
+  if ($("spin").checked) cam.yaw += dt * 0.06;
+  if (!lab.paused) {
+    time += dt;
+    vl.advance(dt);
+  }
+  vl.draw(ctx.getCurrentTexture().createView(), canvas.width, canvas.height, time);
+  n++;
+  if (n % 15 === 0) {
+    const ms = avg(intervals), L = vl.lights.length;
+    hud.textContent = `帧间隔 ${ms.toFixed(1)} ms（约 ${Math.round(1000 / ms)} 帧/秒）\n` +
+      `点光源 + 聚光灯 ${L} 盏，光源 buffer ${L * 48} 字节\n` +
+      `平行光 方位角 ${opt.sun.az}° 高度角 ${opt.sun.alt}°${opt.sun.on ? "" : "（关）"}`;
+  }
+  requestAnimationFrame(tick);
+}
+// 实测脚本用（series/webgpu/prompts/11-valley-light.md 记了怎么用）
+const lab = { vl, opt, cam, errors, applyPreset, toUI, paused: false, get frame() { return n; }, get fps() { return 1000 / avg(intervals); }, get intervals() { return intervals.slice(); } };
+window.__lab = lab;
+requestAnimationFrame(tick);
+} catch (e) { fail(e.message); console.error(e); }
+</script>
+</html>

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11 · 给山谷加平行光、点光源和聚光灯 | webgpu-lab</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --bg: #f7f7f5; --fg: #1d1d1f; --muted: #6b6b70; --card: #ffffff; --line: #e3e3e0; --accent: #2f5bea; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #121214; --fg: #e8e8ea; --muted: #9a9aa2; --card: #1b1b1f; --line: #2c2c32; --accent: #6f8fff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 15px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  a { color: var(--accent); }
+  h1 { font-size: 1.4rem; margin: 8px 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  ol { list-style: none; padding: 0; margin: 0; }
+  li { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 0 0 12px; }
+  li p { margin: 4px 0 0; color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+  <a href="../">← 系列索引</a>
+  <h1>11 · 给山谷加平行光、点光源和聚光灯</h1>
+  <p class="sub">AI学WebGPU⑪：给山谷加平行光、点光源和聚光灯</p>
+  <ol>
+    <li>
+      <a href="valley-light.html"><strong>月夜里的虎跳峡：三种光源</strong></a>
+      <p>还是虎跳峡一带的真实地形（Copernicus DEM），这次给山谷打光：太阳和月亮是平行光，OpenStreetMap 里的 73 个村镇各点一盏点光源，直升机沿金沙江飞，探照灯是聚光灯。场景可切白天、月夜、GIS 山体阴影；衰减方式、照射范围、内外锥角都能调，「对照实验」里能切白模、模拟光源结构体未对齐、再加几百上千盏灯看帧率。拖动旋转，滚轮或双指缩放。</p>
+    </li>
+  </ol>
+</main>
+</body>
+</html>
